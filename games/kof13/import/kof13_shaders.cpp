@@ -1,0 +1,340 @@
+#include "kof13_shaders.h"
+
+#include <sys/stat.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+#if defined(_WIN32)
+#include <direct.h>
+#endif
+
+namespace kof13 {
+
+namespace {
+
+struct Fail : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+inline uint16_t le16(const uint8_t* p) { return uint16_t(p[0]) | uint16_t(p[1]) << 8; }
+inline uint32_t le32(const uint8_t* p) {
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+inline uint64_t le64(const uint8_t* p) { return uint64_t(le32(p)) | uint64_t(le32(p + 4)) << 32; }
+inline uint32_t be32(const uint8_t* p) {
+    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+
+std::string sha1_16(const uint8_t* data, size_t n) {
+    uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+    auto rol = [](uint32_t x, int s) { return (x << s) | (x >> (32 - s)); };
+    auto block = [&](const uint8_t* p) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) w[i] = be32(p + 4 * i);
+        for (int i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) f = (b & c) | (~b & d), k = 0x5A827999;
+            else if (i < 40) f = b ^ c ^ d, k = 0x6ED9EBA1;
+            else if (i < 60) f = (b & c) | (b & d) | (c & d), k = 0x8F1BBCDC;
+            else f = b ^ c ^ d, k = 0xCA62C1D6;
+            uint32_t t = rol(a, 5) + f + e + k + w[i];
+            e = d, d = c, c = rol(b, 30), b = a, a = t;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e;
+    };
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) block(data + i);
+    uint8_t tail[128] = {};
+    size_t rest = n - i;
+    std::memcpy(tail, data + i, rest);
+    tail[rest] = 0x80;
+    size_t len = rest + 1 + 8 <= 64 ? 64 : 128;
+    uint64_t bits = uint64_t(n) * 8;
+    for (int j = 0; j < 8; j++) tail[len - 1 - j] = uint8_t(bits >> (8 * j));
+    block(tail);
+    if (len == 128) block(tail + 64);
+    char out[41];
+    for (int j = 0; j < 5; j++) std::snprintf(out + 8 * j, 9, "%08x", h[j]);
+    return std::string(out, 16);
+}
+
+void make_dir(const std::string& p) {
+#if defined(_WIN32)
+    _mkdir(p.c_str());
+#else
+    mkdir(p.c_str(), 0755);
+#endif
+}
+
+void write_file(const std::string& path, const uint8_t* p, size_t n) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f || std::fwrite(p, 1, n, f) != n) {
+        if (f) std::fclose(f);
+        throw Fail("cannot write " + path + " (" + std::strerror(errno) + ")");
+    }
+    if (std::fclose(f) != 0) throw Fail("cannot write " + path);
+}
+
+bool gunzip(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, std::string& err) {
+    z_stream zs{};
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+        err = "zlib inflateInit2 failed";
+        return false;
+    }
+    zs.next_in = const_cast<Bytef*>(in.data());
+    zs.avail_in = static_cast<uInt>(in.size());
+    out.clear();
+    uint8_t buf[32768];
+    int rc = Z_OK;
+    while (rc == Z_OK) {
+        zs.next_out = buf;
+        zs.avail_out = sizeof(buf);
+        rc = inflate(&zs, Z_NO_FLUSH);
+        size_t got = sizeof(buf) - zs.avail_out;
+        if (got > 0) out.insert(out.end(), buf, buf + got);
+    }
+    inflateEnd(&zs);
+    if (rc != Z_STREAM_END) {
+        err = "zlib inflate failed (code " + std::to_string(rc) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool ends_ci(const std::string& lower, const char* suf) {
+    size_t n = std::strlen(suf);
+    return lower.size() >= n && lower.compare(lower.size() - n, n, suf) == 0;
+}
+
+bool is_shader_name(const std::string& name) {
+    std::string lower = name;
+    for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return ends_ci(lower, ".pso") || ends_ci(lower, ".vso") || ends_ci(lower, ".bnsh") ||
+           ends_ci(lower, ".bnshgz") || ends_ci(lower, ".bnsh.gz");
+}
+
+const char* kStages[] = {"vertex", "hull", "domain", "geometry", "pixel", "compute"};
+
+struct ExtractedStage {
+    std::string id;
+    std::string kind;
+    uint64_t code_off;
+    uint32_t code_size;
+    uint64_t ctrl_off;
+    uint32_t ctrl_size;
+    uint32_t prog_start;
+    uint32_t prog_bytes;
+    uint32_t const_off;
+    uint32_t const_size;
+    std::string code_sha1;
+    std::string ctrl_sha1;
+};
+
+void parse_bnsh(const std::string& name, const uint8_t* ptr, size_t size,
+                const std::string& gdir, std::set<std::string>& seen,
+                std::vector<ExtractedStage>& stages) {
+    if (size < 0x40 || std::memcmp(ptr, "BNSH\0\0\0\0", 8) != 0) return;
+    uint16_t first_block = le16(ptr + 0x16);
+    if (first_block + 0x30 > size) return;
+    const uint8_t* g = ptr + first_block;
+    if (std::memcmp(g, "grsc", 4) != 0) return;
+
+    uint32_t nvar = le32(g + 0x1C);
+    uint64_t var_array = le64(g + 0x20);
+    if (var_array + uint64_t(nvar) * 0x40 > size) return;
+
+    for (uint32_t k = 0; k < nvar; k++) {
+        uint64_t binary = le64(ptr + var_array + k * 0x40 + 0x10);
+        if (!binary || binary + 0x40 > size) continue;
+
+        const uint8_t* p = ptr + binary;
+        for (int s = 0; s < 6; s++) {
+            uint64_t sc = le64(p + 8 + s * 8);
+            if (!sc || sc + 0x40 > size) continue;
+
+            uint64_t ctrl_off = le64(ptr + sc + 8);
+            uint64_t code_off = le64(ptr + sc + 0x10);
+            uint32_t code_size = le32(ptr + sc + 0x18);
+            uint32_t ctrl_size = le32(ptr + sc + 0x1C);
+
+            if (code_off + code_size > size || ctrl_off + ctrl_size > size) continue;
+            if (code_size < 0x30 || ctrl_size < 0x710) continue;
+
+            std::string code_hash = sha1_16(ptr + code_off, code_size);
+            std::string ctrl_hash = sha1_16(ptr + ctrl_off, ctrl_size);
+
+            if (seen.insert("code_" + code_hash).second) {
+                write_file(gdir + "/code_" + code_hash + ".bin", ptr + code_off, code_size);
+            }
+            if (seen.insert("ctrl_" + ctrl_hash).second) {
+                write_file(gdir + "/ctrl_" + ctrl_hash + ".bin", ptr + ctrl_off, ctrl_size);
+            }
+
+            ExtractedStage st;
+            char vbuf[32];
+            std::snprintf(vbuf, sizeof(vbuf), "v%05u", k);
+            st.id = name + "/" + vbuf + "/" + kStages[s];
+            st.kind = kStages[s];
+            st.code_off = code_off;
+            st.code_size = code_size;
+            st.ctrl_off = ctrl_off;
+            st.ctrl_size = ctrl_size;
+            st.prog_start = le32(ptr + ctrl_off + 0x708);
+            st.prog_bytes = le32(ptr + ctrl_off + 0x6F8);
+            st.const_off = le32(ptr + ctrl_off + 0x700);
+            st.const_size = le32(ptr + ctrl_off + 0x6FC);
+            st.code_sha1 = code_hash;
+            st.ctrl_sha1 = ctrl_hash;
+            stages.push_back(std::move(st));
+        }
+    }
+}
+
+void scan_embedded_bnsh(const std::string& mod_name, const std::vector<uint8_t>& flat,
+                        const std::string& gdir, std::set<std::string>& seen,
+                        std::vector<ExtractedStage>& stages) {
+    static constexpr uint8_t kMagic[8] = {'B', 'N', 'S', 'H', 0, 0, 0, 0};
+    if (flat.size() < 0x40) return;
+    size_t idx = 0;
+    for (size_t off = 0; off + 0x40 <= flat.size(); off += 4) {
+        if (std::memcmp(flat.data() + off, kMagic, 8) != 0) continue;
+        uint32_t sz = le32(flat.data() + off + 0x1C);
+        if (sz < 0x40 || off + sz > flat.size()) continue;
+        char label[64];
+        std::snprintf(label, sizeof(label), "%s_emb_%02zu_%zx", mod_name.c_str(), idx++, off);
+        parse_bnsh(label, flat.data() + off, sz, gdir, seen, stages);
+    }
+}
+
+struct ShaderItem {
+    std::string name;
+    nxi::GameImage::Entry entry;
+    int aoc_index = -1;
+};
+
+void collect_recursive(const nxi::GameImage& game, const std::string& dir, std::vector<ShaderItem>& out) {
+    for (const auto& item : game.list(dir)) {
+        std::string full = dir.empty() ? item.first : dir + "/" + item.first;
+        if (item.second.dir) {
+            collect_recursive(game, full, out);
+        } else if (is_shader_name(item.first)) {
+            out.push_back({item.first, item.second, -1});
+        }
+    }
+}
+
+void collect_aoc_recursive(const nxi::GameImage& game, int aoc, const std::string& dir, std::vector<ShaderItem>& out) {
+    for (const auto& item : game.aoc_list(aoc, dir)) {
+        std::string full = dir.empty() ? item.first : dir + "/" + item.first;
+        if (item.second.dir) {
+            collect_aoc_recursive(game, aoc, full, out);
+        } else if (is_shader_name(item.first)) {
+            out.push_back({item.first, item.second, aoc});
+        }
+    }
+}
+
+}  // namespace
+
+long extract_shaders(const nxi::GameImage& game, const std::string& out_dir,
+                     const std::function<void(int, int)>& progress, std::string& error) {
+    try {
+        make_dir(out_dir);
+
+        // In KOF XIII Global Match, RomFS shaders sit in shader/*.pso and shader/*.vso (BNSH).
+        std::vector<ShaderItem> shader_entries;
+        for (const char* dir : {"shader", "SHADER"}) {
+            auto list = game.list(dir);
+            for (const auto& item : list) {
+                if (!item.second.dir && is_shader_name(item.first)) shader_entries.push_back({item.first, item.second, -1});
+            }
+            if (!shader_entries.empty()) break;
+        }
+        if (shader_entries.empty()) {
+            collect_recursive(game, "", shader_entries);
+        }
+        for (int aoc : game.aoc_indices()) {
+            collect_aoc_recursive(game, aoc, "", shader_entries);
+        }
+
+        std::string gdir = out_dir + "/bnsh";
+        make_dir(gdir);
+
+        std::set<std::string> seen;
+        std::vector<ExtractedStage> stages;
+        std::vector<uint8_t> raw, inflated;
+
+        const int total_steps = int(shader_entries.size()) + 1;
+        for (size_t i = 0; i < shader_entries.size(); i++) {
+            if (progress) progress(int(i), total_steps);
+            const auto& item = shader_entries[i];
+            raw.resize(size_t(item.entry.size));
+            uint64_t got = item.aoc_index >= 0 ? game.aoc_read(item.aoc_index, item.entry, 0, raw.data(), raw.size())
+                                               : game.read(item.entry, 0, raw.data(), raw.size());
+            if (got != raw.size()) {
+                throw Fail("cannot read " + item.name);
+            }
+            if (raw.size() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B) {
+                std::string zerr;
+                if (!gunzip(raw, inflated, zerr)) {
+                    throw Fail("cannot decompress " + item.name + ": " + zerr);
+                }
+                parse_bnsh(item.name, inflated.data(), inflated.size(), gdir, seen, stages);
+            } else {
+                parse_bnsh(item.name, raw.data(), raw.size(), gdir, seen, stages);
+            }
+        }
+
+        // Also extract the 19 embedded BNSH shader containers inside ExeFS/main.
+        auto main_it = game.exefs().find("main");
+        if (main_it != game.exefs().end()) {
+            std::vector<uint8_t> flat;
+            std::string nerr;
+            if (!nxi::nso_to_flat_image(main_it->second, flat, nerr)) {
+                throw Fail("cannot decompress ExeFS/main for shader scan: " + nerr);
+            }
+            scan_embedded_bnsh("main", flat, gdir, seen, stages);
+        }
+
+        if (progress) progress(total_steps, total_steps);
+
+        if (stages.empty()) {
+            throw Fail("found 0 BNSH stages in RomFS or ExeFS (is it KOF XIII Global Match?)");
+        }
+
+        std::string manifest =
+            "id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogram_start\tprogram_bytes\tconst_off\tconst_size\t"
+            "code_sha1_16\tcode_file\tctrl_file\n";
+        char line[512];
+        for (const auto& s : stages) {
+            std::snprintf(line, sizeof(line),
+                          "%s\t%s\t0x%llx\t0x%x\t0x%llx\t0x%x\t0x%x\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n",
+                          s.id.c_str(), s.kind.c_str(), (unsigned long long)s.code_off, s.code_size,
+                          (unsigned long long)s.ctrl_off, s.ctrl_size, s.prog_start, s.prog_bytes, s.const_off,
+                          s.const_size, s.code_sha1.c_str(), s.code_sha1.c_str(), s.ctrl_sha1.c_str());
+            manifest += line;
+        }
+        write_file(gdir + "/manifest.tsv", reinterpret_cast<const uint8_t*>(manifest.data()), manifest.size());
+
+        std::set<std::string> code_blocks;
+        for (const auto& s : stages) code_blocks.insert(s.code_sha1);
+        return long(code_blocks.size());
+    } catch (const Fail& e) {
+        error = e.what();
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    return -1;
+}
+
+}  // namespace kof13
