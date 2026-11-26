@@ -95,7 +95,7 @@ uint64_t system_tick() { return det::system_tick(plat::adjust_guest_ticks(plat::
 static bool spin_naps() {
     static const bool on = [] {
         if (const char* e = std::getenv("NX_SPIN_NAPS")) return e[0] == '1';
-        return std::strcmp(nx::game::kInfo.id, "hades") == 0;
+        return std::strcmp(nx::game::kInfo.id, "hades") == 0 || std::strcmp(nx::game::kInfo.id, "kof13") == 0;
     }();
     return on;
 }
@@ -600,10 +600,12 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             KThread* t = t_self;
             uint64_t now = plat::monotonic_ns();
             if (now - t->last_yield > 2'000'000) t->yields = 0;
-            if (!spin_naps() || ++t->yields <= 32)
+            if (!spin_naps() || ++t->yields <= 32) {
                 plat::yield();
-            else
-                plat::sleep_ns(500'000);
+            } else {
+                static const int64_t kNapNs = std::strcmp(nx::game::kInfo.id, "kof13") == 0 ? 200'000 : 500'000;
+                plat::sleep_ns(kNapNs);
+            }
             t->last_yield = plat::monotonic_ns();
             return;
         }

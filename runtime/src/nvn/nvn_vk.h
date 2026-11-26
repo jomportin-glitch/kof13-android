@@ -309,6 +309,8 @@ bool gpu_profile_on();  // NX_GPU_PROFILE=1: per-pass labels, every submit waite
 bool janitor_on();
 void janitor_run(std::function<void()> job);
 void janitor_wait(const std::atomic<bool>& done);
+bool perf_breakdown_on();
+void perf_add_rcpu(int bucket, uint64_t ns);
 bool gpu_busy_on();
 void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_part_end(uint32_t slot, uint32_t part, VkCommandBuffer cb);

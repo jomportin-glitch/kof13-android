@@ -11,6 +11,13 @@
 #include <nx/runtime.h>
 
 #include "platform.h"
+#include "roguelike.h"
+
+#if defined(__ANDROID__)
+namespace nx::plat {
+void notify_custom_ui(int what);
+}
+#endif
 
 namespace nx {
 
@@ -121,6 +128,12 @@ void game::after_init() {
     // Buffer Cache, NX_IMAGE_STORAGE=0 (keeps Adreno UBWC active), dedicated replay thread, frameskip, and staging ring
     // stay active by default.
     install_movie_wrapper_hooks();
+#if defined(__ANDROID__)
+    kof13::roguelike::set_ui_wake_cb(nx::plat::notify_custom_ui);
+#endif
+    if (const nx::LoadedModule* m = nx::module_at(kModuleBase)) {
+        kof13::roguelike::install_hooks(m->base);
+    }
 #if defined(_WIN32)
     if (!std::getenv("NX_BUFFER_CACHE")) _putenv_s("NX_BUFFER_CACHE", "1");
     if (!std::getenv("NX_IMAGE_STORAGE")) _putenv_s("NX_IMAGE_STORAGE", "0");

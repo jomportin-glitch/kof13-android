@@ -45,10 +45,11 @@ int api_stage(ShaderStage s) { return s == ShaderStage::Fragment ? 1 : s == Shad
 // The texture and sampler a handle names in the bound pools, looked up (texture_for without its cache).
 // `has_sampler`: the sampler pool had the slot (`sampler` is left alone otherwise).
 void lookup_handle(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewInfo* view,
-                   bool* has_sampler = nullptr) {
+                   bool* has_sampler = nullptr, Texture** out_obj = nullptr) {
     uint32_t sid = 0;
     uint32_t tid = handle_texture(handle, &sid);
     texture = 0;
+    if (out_obj) *out_obj = nullptr;
     if (view) *view = {};
     // The pools' maps are read under the objects lock, and at the replay's mark (nvn_incarnation.cpp): the game's
     // recording thread registers the next frame's slots meanwhile (98% of the registrations, DEBUG.md #56).
@@ -94,6 +95,7 @@ void lookup_handle(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, Vie
             const char* e = std::getenv("NX_SNAPSHOT_MEMORY");
             return !(e && e[0] == '0');
         }();
+        Texture* resolved_obj = nullptr;
         if (texture && e.snapshot) {
             Texture* now = get<Texture>(texture);
             Texture* then = get<Texture>(e.snapshot);
@@ -101,8 +103,16 @@ void lookup_handle(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, Vie
                          (now->memory != then->memory || now->width != then->width || now->height != then->height ||
                           now->depth != then->depth || now->levels != then->levels);
             moved = moved || (now && then && memory_rule && now->memory != then->memory);
-            if (then && (!now || moved || now->target != then->target || now->format != then->format)) texture = e.snapshot;
+            if (then && (!now || moved || now->target != then->target || now->format != then->format)) {
+                texture = e.snapshot;
+                resolved_obj = then;
+            } else {
+                resolved_obj = now;
+            }
+        } else if (texture && out_obj) {
+            resolved_obj = get<Texture>(texture);
         }
+        if (out_obj) *out_obj = resolved_obj;
         if (view && e.has_view) *view = e.view;
     }
 }
@@ -181,8 +191,7 @@ HandleSlot* handle_slot(uint64_t handle) {
         }
         s = HandleSlot{};
         s.generation = g_handle_generation, s.handle = handle, s.texture_pool = tp, s.sampler_pool = sp;
-        lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler);
-        s.object = s.texture ? get<Texture>(s.texture) : nullptr;
+        lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler, &s.object);
         g_handle_used++, g_handle_misses++;
         return &s;
     }
@@ -297,7 +306,7 @@ struct SetWrite {  // one write of a set, as the set cache compares it
 struct Descriptors {
     VkDescriptorSet sets[4] = {};
     std::vector<VkWriteDescriptorSet> writes;
-    std::vector<uint8_t> set_index;  // the set of each write (its dstSet is filled when the set is known)
+    std::vector<VkWriteDescriptorSet> set_writes[4];
     std::vector<VkDescriptorBufferInfo> buffers;
     std::vector<VkDescriptorImageInfo> images;
     std::vector<SetWrite> key;  // scratch for the set cache
@@ -341,12 +350,15 @@ uint64_t handle_bits(H h) {
 // d.sets from the cache or newly made, the writes of the cached ones dropped and the rest pointed at their new sets.
 void resolve_sets(const ProgramLayout& layout) {
     Descriptors& d = g_sets;
+    d.writes.clear();
     for (uint32_t k = 0; k < 4; k++) {
+        d.sets[k] = VK_NULL_HANDLE;
+        const auto& sw = d.set_writes[k];
+        if (sw.empty()) continue;
         d.key.clear();
+        d.key.reserve(sw.size());
         uint64_t h = handle_bits(layout.sets[k]) * 0x9E3779B97F4A7C15ull;
-        for (size_t i = 0; i < d.writes.size(); i++) {
-            if (d.set_index[i] != k) continue;
-            const VkWriteDescriptorSet& w = d.writes[i];
+        for (const VkWriteDescriptorSet& w : sw) {
             SetWrite e;
             e.binding = w.dstBinding, e.type = uint32_t(w.descriptorType);
             if (w.pBufferInfo)
@@ -358,8 +370,6 @@ void resolve_sets(const ProgramLayout& layout) {
                 h = (h ^ v) * 0x100000001B3ull, h ^= h >> 31;
             d.key.push_back(e);
         }
-        d.sets[k] = VK_NULL_HANDLE;
-        if (d.key.empty()) continue;
         CachedSet* slot = nullptr;
         for (uint32_t probe = uint32_t(h >> 32);; probe++) {
             CachedSet& c = g_set_cache[probe & (kSetSlots - 1)];
@@ -375,17 +385,15 @@ void resolve_sets(const ProgramLayout& layout) {
         }
         if (d.sets[k]) continue;
         d.sets[k] = descriptor_set(layout.sets[k]), g_set_misses++;
-        for (size_t i = 0; i < d.writes.size(); i++)
-            if (d.set_index[i] == k) d.writes[i].dstSet = d.sets[k];
+        for (VkWriteDescriptorSet w : sw) {
+            w.dstSet = d.sets[k];
+            d.writes.push_back(w);
+        }
         if (!d.sets[k] || g_set_used >= kSetSlots / 2) continue;
         *slot = {g_set_generation, h, layout.sets[k], uint32_t(g_set_arena.size()), uint32_t(d.key.size()), d.sets[k]};
         g_set_arena.insert(g_set_arena.end(), d.key.begin(), d.key.end());
         g_set_used++;
     }
-    size_t kept = 0;  // the writes of new sets only
-    for (size_t i = 0; i < d.writes.size(); i++)
-        if (d.writes[i].dstSet) d.writes[kept++] = d.writes[i];
-    d.writes.resize(kept);
 }
 
 }  // namespace
@@ -406,23 +414,27 @@ void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewI
 // declares anything in (usually two of the four) are neither allocated nor bound.
 void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {
     Descriptors& d = g_sets;
-    if (draw_slow(kSlowScratch))
+    if (draw_slow(kSlowScratch)) {
         d = Descriptors{};
-    else
-        d.writes.clear(), d.set_index.clear(), d.buffers.clear(), d.images.clear();
+    } else {
+        d.writes.clear(), d.buffers.clear(), d.images.clear();
+        for (auto& sw : d.set_writes) sw.clear();
+    }
     d.dynamic = 0;
     const bool every_set = draw_slow(kSlowEmptySets), shared = !draw_slow(kSlowUploads), cached = set_cache_on();
     for (int k = 0; k < 4; k++) d.sets[k] = every_set ? descriptor_set(layout.sets[k]) : VK_NULL_HANDLE;
-    auto set_of = [&](uint32_t k) {  // with the set cache, made (or found) in bind_sets
-        d.set_index.push_back(uint8_t(k));
-        if (cached) return VkDescriptorSet(VK_NULL_HANDLE);
-        if (!d.sets[k]) d.sets[k] = descriptor_set(layout.sets[k]);
-        return d.sets[k];
+    auto push_write = [&](uint32_t k, VkWriteDescriptorSet w) {
+        if (cached) {
+            d.set_writes[k].push_back(w);
+        } else {
+            if (!d.sets[k]) d.sets[k] = descriptor_set(layout.sets[k]);
+            w.dstSet = d.sets[k];
+            d.writes.push_back(w);
+        }
     };
-    auto& writes = d.writes;
     auto& buffers = d.buffers;
     auto& images = d.images;
-    buffers.reserve(1024), images.reserve(1024), writes.reserve(2048);  // pointers into them are kept
+    buffers.reserve(1024), images.reserve(1024), d.writes.reserve(2048);  // pointers into them are kept
     float vw = g_state.has_viewport ? float(g_state.viewport[2]) : 1280.0f;
     float vh = g_state.has_viewport ? float(g_state.viewport[3]) : 720.0f;
     if (g_uw_wide && g_state.has_viewport) {  // NX_ULTRAWIDE: the viewport the shaders see is the widened one
@@ -455,7 +467,8 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     };
     // The written ranges first (nvn_written.cpp): two bindings of one dispatch that meet get one copy, and bindings
     // that read what the dispatch writes see it, as on the GPU.
-    for (const ShaderInfo* s : shaders)
+    for (const ShaderInfo* s : shaders) {
+        if (s->stage != ShaderStage::Compute) continue;
         for (const DescriptorBinding& b : s->refl.bindings) {
             const uint8_t* p;
             uint64_t size;
@@ -463,9 +476,12 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 p && size && !written_separate())
                 written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
         }
+    }
+    bool has_set3 = false;
     for (const ShaderInfo* s : shaders) {
         int st = api_stage(s->stage);
         for (const DescriptorBinding& b : s->refl.bindings) {
+            if (b.set == 3) has_set3 = true;
             if (b.set >= 2) continue;
             VkDescriptorBufferInfo info{};
             switch (b.nvn.source) {
@@ -531,32 +547,31 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             }
             buffers.push_back(info);
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = set_of(b.set);
             w.dstBinding = b.binding;
             w.descriptorCount = 1;
             w.descriptorType = type;
             w.pBufferInfo = &buffers.back();
-            writes.push_back(w);
+            push_write(b.set, w);
         }
     }
     const DrawTextures& t = g_textures;
     for (size_t k = 0; k < t.bindings.size(); k++) {
         auto [s, b] = t.bindings[k];
-        const ResolvedTexture r = k < t.resolved.size() ? t.resolved[k] : ResolvedTexture{};
+        const ResolvedTexture& r = k < t.resolved.size() ? t.resolved[k] : ResolvedTexture{};
         VkDescriptorImageInfo ii{};
         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ii.imageView = r.texture ? sampled_view(cb, r.texture, b->image, &r.view, &ii.imageLayout)
+        ii.imageView = r.texture ? sampled_view_tex(cb, r.texture, r.object, b->image, &r.view, &ii.imageLayout)
                                  : dummy_view(cb, b->image);
         ii.sampler = r.vk_sampler ? r.vk_sampler : sampler_for(r.sampler, b->image.depth, g_state.depth.depth_test);
         images.push_back(ii);
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = set_of(2);
         w.dstBinding = b->binding;
         w.descriptorCount = 1;
         w.descriptorType = VkDescriptorType(b->type);
         w.pImageInfo = &images.back();
-        writes.push_back(w);
+        push_write(2, w);
     }
+    if (!has_set3) return;
     for (const ShaderInfo* s : shaders) {
         int st = api_stage(s->stage);
         for (const DescriptorBinding& b : s->refl.bindings) {
@@ -573,12 +588,11 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             images.push_back(ii);
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = set_of(3);
             w.dstBinding = b.binding;
             w.descriptorCount = 1;
             w.descriptorType = VkDescriptorType(b.type);
             w.pImageInfo = &images.back();
-            writes.push_back(w);
+            push_write(3, w);
         }
     }
 }
@@ -627,8 +641,8 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
             if (b.set == 2) t.bindings.push_back({s, &b});
             if (b.set == 3) out |= kNeedBreak;  // storage images change layout
         }
-    t.handles.assign(t.bindings.size(), 0);
-    t.resolved.assign(t.bindings.size(), ResolvedTexture{});
+    t.handles.resize(t.bindings.size());
+    t.resolved.resize(t.bindings.size());
     const uint64_t submit_ns = submit_start_ns();
     for (size_t k = 0; k < t.bindings.size(); k++) {
         auto [s, b] = t.bindings[k];
@@ -643,11 +657,17 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
         }
         t.handles[k] = handle;
         ResolvedTexture& r = t.resolved[k];
+        r = ResolvedTexture{};
         uint64_t texture = 0;
         // A pool entry naming a texture that no longer exists samples the dummy, like no texture: it ended the
         // render pass at every draw (~1.4M times in a run, docs/nvn/DEBUG.md #34).
         if (HandleSlot* slot = handle_slot(handle)) {
-            if (slot->object) texture = slot->texture, slot->object->last_sampled = submit_ns;
+            if (slot->object) {
+                texture = slot->texture;
+                r.object = slot->object;
+                if (slot->object->last_sampled.load(std::memory_order_relaxed) != submit_ns)
+                    slot->object->last_sampled.store(submit_ns, std::memory_order_relaxed);
+            }
             r.sampler = slot->sampler, r.view = slot->view;
             // The same for every draw (a cache key built per binding otherwise, nvn_sampler.cpp). NX_LOD_BIAS applies
             // to the 3D draws only: those that test depth.
@@ -656,16 +676,18 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
             if (!vk) vk = sampler_for(slot->sampler, b->image.depth, biased);
             r.vk_sampler = vk;
         } else {
-            lookup_handle(handle, texture, r.sampler, &r.view);
-            if (Texture* sampled = texture ? get<Texture>(texture) : nullptr)
-                sampled->last_sampled = submit_ns;
-            else
+            lookup_handle(handle, texture, r.sampler, &r.view, nullptr, &r.object);
+            if (r.object) {
+                if (r.object->last_sampled.load(std::memory_order_relaxed) != submit_ns)
+                    r.object->last_sampled.store(submit_ns, std::memory_order_relaxed);
+            } else {
                 texture = 0;
+            }
         }
         r.texture = texture;
-        if (texture ? !sampled_ready(texture) : !dummy_ready(b->image)) out |= kNeedBreak;
+        if (texture ? !sampled_ready_tex(r.object) : !dummy_ready(b->image)) out |= kNeedBreak;
         if (!texture) continue;
-        GpuImage* img = image_of(texture);
+        GpuImage* img = r.object ? r.object->image.get() : nullptr;
         // Sampling one of the open pass's targets (a depth buffer read back by the character lighting) needs what
         // was rendered stored first: a fresh pass. SetRenderTargets used to end every pass, which did this by chance
         // (docs/nvn/DEBUG.md #35). Only when a draw of this pass wrote it (pass_wrote, nvn_draw.cpp).

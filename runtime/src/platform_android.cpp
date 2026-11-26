@@ -680,6 +680,7 @@ int on_ui_request(int fd, int, void*) {
     bool want_menu = false;
     bool want_replay = false;
     bool want_pause_prompt = false;
+    int want_custom_ui = -1;
     ssize_t n;
     while ((n = read(fd, buf, sizeof buf)) > 0) {
         for (ssize_t i = 0; i < n; i++) {
@@ -687,6 +688,8 @@ int on_ui_request(int fd, int, void*) {
             else if (buf[i] == 2) want_menu = true;
             else if (buf[i] == 3) want_replay = true;
             else if (buf[i] == 4) want_pause_prompt = true;
+            else if (buf[i] == 5) want_custom_ui = 1;
+            else if (buf[i] == 6) want_custom_ui = 0;
         }
     }
     if (g_activity) {
@@ -694,6 +697,8 @@ int on_ui_request(int fd, int, void*) {
         if (want_menu) call_activity_void(g_activity->env, g_activity->clazz, "openMenuFromNative");
         if (want_replay) call_activity_void(g_activity->env, g_activity->clazz, "openReplayFromNative");
         if (want_pause_prompt) call_activity_void(g_activity->env, g_activity->clazz, "showPauseReplayPromptFromNative");
+        if (want_custom_ui == 1) call_activity_void(g_activity->env, g_activity->clazz, "openCustomUiFromNative");
+        else if (want_custom_ui == 0) call_activity_void(g_activity->env, g_activity->clazz, "closeCustomUiFromNative");
     }
     return 1;
 }
@@ -745,6 +750,10 @@ void notify_open_replay() {
 }
 void notify_pause_prompt() {
     char c = 4;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+void notify_custom_ui(int what) {
+    char c = (what != 0) ? 5 : 6;
     if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
 }
 }  // namespace nx::plat

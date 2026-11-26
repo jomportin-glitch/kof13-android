@@ -104,6 +104,15 @@ public class GameActivity extends NativeActivity {
     static native void nativeReplaySetHoldScrub(int dir);
     static native void nativeReplayUpdatePad(long buttons, float lx, float ly, float rx, float ry, float lt, float rt);
 
+    // Crimson Trial (Roguelike Mode) JNI bridge
+    static native String nativeRogueStateJson();
+    static native boolean nativeRogueAction(int action, int param1, int param2);
+    static native void nativeRogueOpenHub();
+    static native boolean nativeRogueIsEnabled();
+    static native void nativeRogueSetEnabled(boolean enabled);
+    static native int[] nativeRogueHudInts();
+    static native String nativeRogueHudText();
+
     private final boolean es = Locale.getDefault().getLanguage().equals("es");
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Map<String, String> config = new LinkedHashMap<>();
@@ -112,6 +121,9 @@ public class GameActivity extends NativeActivity {
     private FrameLayout menuPanel;
     private FrameLayout editorPanel;
     private InstantReplayOverlay replayPanel;
+    private CrimsonOverlay crimsonPanel;
+    private LinearLayout crimsonHudPill;
+    private TextView crimsonHudText;
     private LinearLayout pausePromptPanel;
     private LinearLayout pauseBarPanel;
     private TextView pauseBarLabel;
@@ -120,6 +132,13 @@ public class GameActivity extends NativeActivity {
     private boolean menuOpen;
     private boolean editorOpen;
     private boolean replayOpen;
+    private boolean crimsonPausedByHub;
+    private boolean crimsonHudAttached;
+    private String lastCrimsonHudText = "";
+    private String cachedCrimsonEnemyTag = "";
+    private String cachedCrimsonFlash = "";
+    private int lastCrimsonHudKey = Integer.MIN_VALUE;
+    private boolean lastCrimsonFlashActive;
     private boolean replayPortrait;
     private boolean pausePromptAttached;
 
@@ -189,6 +208,7 @@ public class GameActivity extends NativeActivity {
             }
         });
         ui.postDelayed(pausePollTask, 400);
+        startCrimsonHudPoller();
     }
 
     @Override
@@ -211,6 +231,9 @@ public class GameActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        stopCrimsonHudPoller();
+        closeCrimsonOverlay();
+        dismissCrimsonHudPill();
         ui.removeCallbacks(pausePollTask);
         ui.removeCallbacks(hidePausePromptTask);
         if (nativeOk) {
@@ -266,20 +289,31 @@ public class GameActivity extends NativeActivity {
 
     /** Called from C++ (platform_android.cpp UI pipe) when a swipe from the outer left edge is detected on the game surface. */
     public void openMenuFromNative() {
-        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen) return;
+        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen || crimsonPanel != null) return;
         openSidebar();
     }
 
     /** Called from C++ when the Instant Replay hotkey or on-screen RP button is triggered. */
     public void openReplayFromNative() {
-        if (isFinishing() || isDestroyed() || editorOpen || replayOpen) return;
+        if (isFinishing() || isDestroyed() || editorOpen || replayOpen || crimsonPanel != null) return;
         openInstantReplay(false);
     }
 
     /** Called from C++ when the player presses + (Start) during battle to pause KOF XIII. */
     public void showPauseReplayPromptFromNative() {
-        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen) return;
+        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen || crimsonPanel != null) return;
         showPauseReplayPrompt();
+    }
+
+    /** Called from C++ (platform_android.cpp UI pipe byte 5) to open or refresh Crimson Trial modal UI. */
+    public void openCustomUiFromNative() {
+        if (isFinishing() || isDestroyed()) return;
+        openCrimsonOverlay();
+    }
+
+    /** Called from C++ (platform_android.cpp UI pipe byte 6) to dismiss Crimson Trial modal UI. */
+    public void closeCustomUiFromNative() {
+        closeCrimsonOverlay();
     }
 
     // ---- Outer-left-edge grab strip ----------------------------------------------------------------------------
@@ -697,7 +731,7 @@ public class GameActivity extends NativeActivity {
     // ---- In-Game Sidebar Drawer --------------------------------------------------------------------------------
 
     private void openSidebar() {
-        if (menuOpen || editorOpen || replayOpen || isFinishing() || isDestroyed()) return;
+        if (menuOpen || editorOpen || replayOpen || crimsonPanel != null || isFinishing() || isDestroyed()) return;
         View decor = getWindow().getDecorView();
         if (decor == null || decor.getWindowToken() == null) return;
         menuOpen = true;
@@ -788,6 +822,25 @@ public class GameActivity extends NativeActivity {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, 0, 0, dp(12));
+
+        // 0. Crimson Trial (Roguelike Mode) quick hub & mode toggle
+        body.addView(sectionHeader("Crimson Trial (Roguelike Mode)"));
+        final boolean rogueOn = nativeOk && nativeRogueIsEnabled();
+        Button rogueBtn = actionBtn(
+                rogueOn ? "🔥 Open Crimson Trial Hub & Altar" : "⚔ Crimson Trial Hub (Survival -> Vanilla)",
+                rogueOn ? Color.rgb(190, 38, 51) : Color.rgb(68, 76, 92));
+        rogueBtn.setTextSize(13);
+        rogueBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeSidebar();
+                if (nativeOk) nativeRogueOpenHub();
+            }
+        });
+        LinearLayout.LayoutParams ctrlp = new LinearLayout.LayoutParams(-1, dp(40));
+        ctrlp.topMargin = dp(4);
+        ctrlp.bottomMargin = dp(6);
+        body.addView(rogueBtn, ctrlp);
 
         // 1. Instant Replay & Frame/Speed Controls section
         body.addView(sectionHeader(t("Instant Replay, cuadros y cámara lenta", "Instant Replay, Frame & Slow-Mo")));
@@ -1505,5 +1558,245 @@ public class GameActivity extends NativeActivity {
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         }
+    }
+
+    // ---- Crimson Trial (Roguelike Mode) Overlay & Live Combat HUD Pill -----------------------------------------
+
+    private final Runnable crimsonHudPollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            boolean activeRun = false;
+            if (nativeOk) {
+                try {
+                    int[] ints = nativeRogueHudInts();
+                    if (ints != null && ints.length >= 16) {
+                        activeRun = ints[1] != 0;
+                        boolean inBattle = ints[2] != 0;
+                        int modalKind = ints[3];
+                        if (modalKind != CrimsonOverlay.MODAL_NONE && !menuOpen && !editorOpen && !replayOpen) {
+                            if (crimsonPanel == null) {
+                                openCrimsonOverlay();
+                            }
+                        }
+                        if (activeRun && inBattle && modalKind == CrimsonOverlay.MODAL_NONE
+                                && crimsonPanel == null && !menuOpen && !editorOpen && !replayOpen) {
+                            updateCrimsonHudPill(ints);
+                        } else {
+                            dismissCrimsonHudPill();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            ui.postDelayed(this, activeRun ? 320 : 600);
+        }
+    };
+
+    private void startCrimsonHudPoller() {
+        ui.removeCallbacks(crimsonHudPollTask);
+        ui.postDelayed(crimsonHudPollTask, 500);
+    }
+
+    private void stopCrimsonHudPoller() {
+        ui.removeCallbacks(crimsonHudPollTask);
+    }
+
+    private void openCrimsonOverlay() {
+        if (isFinishing() || isDestroyed()) return;
+        View decor = getWindow().getDecorView();
+        if (decor == null || decor.getWindowToken() == null) return;
+        if (!nativeOk) return;
+
+        if (menuOpen) closeSidebar();
+        removePausePrompt();
+        removePauseBar();
+        dismissCrimsonHudPill();
+
+        if (crimsonPanel != null) {
+            crimsonPanel.refresh();
+            if (crimsonPanel != null) {
+                boolean nowHub = crimsonPanel.getCurrentModal() == CrimsonOverlay.MODAL_HUB;
+                if (nowHub && !crimsonPausedByHub) {
+                    nativeSetMenuPaused(true);
+                    crimsonPausedByHub = true;
+                } else if (!nowHub && crimsonPausedByHub) {
+                    nativeSetMenuPaused(false);
+                    crimsonPausedByHub = false;
+                }
+                crimsonPanel.requestFocus();
+            }
+            return;
+        }
+
+        Map<String, String> cfg = Launcher.readConfig(configFile());
+        boolean swapAbxy = "1".equals(cfg.get("NX_GAMEPAD_LAYOUT"));
+
+        CrimsonOverlay overlay = new CrimsonOverlay(this, new CrimsonOverlay.Host() {
+            @Override
+            public String getRogueStateJson() {
+                return nativeOk ? nativeRogueStateJson() : "";
+            }
+
+            @Override
+            public boolean sendRogueAction(int action, int p1, int p2) {
+                return nativeOk && nativeRogueAction(action, p1, p2);
+            }
+
+            @Override
+            public void onCrimsonClosed(boolean wasHub) {
+                closeCrimsonOverlay();
+            }
+        }, swapAbxy);
+
+        int modal = overlay.getCurrentModal();
+        if (modal == CrimsonOverlay.MODAL_NONE) {
+            return;
+        }
+
+        try {
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.token = decor.getWindowToken();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            lp.setTitle("kof13-crimson-trial");
+            getWindowManager().addView(overlay, lp);
+            crimsonPanel = overlay;
+            nativeSetOverlaySuppressed(true);
+            if (modal == CrimsonOverlay.MODAL_HUB) {
+                nativeSetMenuPaused(true);
+                crimsonPausedByHub = true;
+            }
+            overlay.requestFocus();
+        } catch (Throwable t) {
+            crimsonPanel = null;
+            if (crimsonPausedByHub) {
+                nativeSetMenuPaused(false);
+                crimsonPausedByHub = false;
+            }
+            nativeSetOverlaySuppressed(false);
+            Log.e(TAG, "CrimsonOverlay attach failed: " + t);
+        }
+    }
+
+    private void closeCrimsonOverlay() {
+        CrimsonOverlay panel = crimsonPanel;
+        crimsonPanel = null;
+        if (panel != null) {
+            removePanelQuiet(panel);
+        }
+        if (nativeOk) {
+            if (crimsonPausedByHub) {
+                nativeSetMenuPaused(false);
+                crimsonPausedByHub = false;
+            }
+            nativeSetOverlaySuppressed(false);
+            if (nativeIsUserFramePaused()) ensurePauseBar();
+        } else {
+            crimsonPausedByHub = false;
+        }
+    }
+
+    private void updateCrimsonHudPill(int[] ints) {
+        View decor = getWindow().getDecorView();
+        if (decor == null || decor.getWindowToken() == null) return;
+        if (!crimsonHudAttached) {
+            try {
+                LinearLayout bar = new LinearLayout(this);
+                bar.setOrientation(LinearLayout.HORIZONTAL);
+                bar.setGravity(Gravity.CENTER_VERTICAL);
+                bar.setPadding(dp(10), dp(4), dp(10), dp(4));
+                bar.setBackground(pillBg(Color.argb(198, 16, 10, 18), Color.argb(190, 225, 45, 57), dp(1), dp(12)));
+                bar.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (nativeOk) nativeRogueOpenHub();
+                    }
+                });
+
+                TextView tv = new TextView(this);
+                tv.setTextColor(Color.rgb(248, 250, 252));
+                tv.setTextSize(10.5f);
+                tv.setTypeface(Typeface.MONOSPACE);
+                bar.addView(tv);
+
+                WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT);
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                lp.y = dp(4);
+                lp.token = decor.getWindowToken();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                lp.setTitle("kof13-crimson-hud");
+                getWindowManager().addView(bar, lp);
+                crimsonHudPill = bar;
+                crimsonHudText = tv;
+                crimsonHudAttached = true;
+            } catch (Throwable t) {
+                Log.e(TAG, "Crimson HUD pill failed: " + t);
+                return;
+            }
+        }
+
+        if (crimsonHudText != null) {
+            int flags = ints[15];
+            int burn = flags & 0xF;
+            boolean swReady = (flags & (1 << 4)) != 0;
+            boolean chill = (flags & (1 << 5)) != 0;
+            boolean flashActive = (flags & (1 << 6)) != 0;
+            int relics = (flags >> 8) & 0xFF;
+            int hudKey = (ints[5] & 0xFF) ^ ((ints[6] & 0xFF) << 8) ^ (relics << 16) ^ (ints[13] << 20);
+            if (lastCrimsonHudText.isEmpty() || hudKey != lastCrimsonHudKey || flashActive || lastCrimsonFlashActive) {
+                String rawTxt = nativeRogueHudText();
+                String[] lines = rawTxt != null ? rawTxt.split("\n", -1) : new String[0];
+                cachedCrimsonEnemyTag = lines.length > 3 ? lines[3] : "";
+                cachedCrimsonFlash = lines.length > 4 ? lines[4] : "";
+                lastCrimsonHudKey = hudKey;
+                lastCrimsonFlashActive = flashActive;
+            }
+
+            StringBuilder sb = new StringBuilder(64);
+            sb.append("STG ").append(ints[5]).append('/').append(ints[6])
+              .append("  •  ").append(ints[7]).append("c  •  ATK ").append(ints[13]).append('%');
+            if (ints[14] > 0) sb.append(" DEF ").append(ints[14]).append('%');
+            sb.append("  •  R:").append(relics);
+            if (burn > 0) sb.append("  🔥x").append(burn);
+            if (chill) sb.append("  ❄");
+            if (swReady) sb.append("  ★2ND");
+            if (!cachedCrimsonEnemyTag.isEmpty() || !cachedCrimsonFlash.isEmpty()) {
+                sb.append('\n');
+                if (!cachedCrimsonEnemyTag.isEmpty()) sb.append(cachedCrimsonEnemyTag);
+                if (!cachedCrimsonFlash.isEmpty()) {
+                    if (!cachedCrimsonEnemyTag.isEmpty()) sb.append("  •  ");
+                    sb.append(cachedCrimsonFlash);
+                }
+            }
+            String nextTxt = sb.toString();
+            if (!nextTxt.equals(lastCrimsonHudText)) {
+                lastCrimsonHudText = nextTxt;
+                crimsonHudText.setText(nextTxt);
+            }
+        }
+    }
+
+    private void dismissCrimsonHudPill() {
+        if (!crimsonHudAttached) return;
+        removePanelQuiet(crimsonHudPill);
+        crimsonHudPill = null;
+        crimsonHudText = null;
+        crimsonHudAttached = false;
+        lastCrimsonHudText = "";
+        cachedCrimsonEnemyTag = "";
+        cachedCrimsonFlash = "";
+        lastCrimsonHudKey = Integer.MIN_VALUE;
+        lastCrimsonFlashActive = false;
     }
 }

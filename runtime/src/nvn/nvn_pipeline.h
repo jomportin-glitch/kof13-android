@@ -129,6 +129,8 @@ VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
 // images the GPU renders stay GENERAL (a bloom chain samples one level while rendering another).
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
                          VkImageLayout* layout);
+VkImageView sampled_view_tex(VkCommandBuffer cb, uint64_t texture, Texture* t, const ImageShape& shape,
+                             const ViewInfo* view, VkImageLayout* layout);
 // The image behind a texture with its contents in place (uploaded, CPU writes applied, never-written ones cleared);
 // null for an unknown texture. Records transfers: outside render passes.
 GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture);
@@ -158,6 +160,7 @@ VkFormat view_format(const GpuImage& img, uint32_t nvn);
 void forget_image_views(const GpuImage& img);
 // True when sampled_view() would need no transfer or layout change (it can then be called inside a render pass).
 bool sampled_ready(uint64_t texture);
+bool sampled_ready_tex(Texture* t);
 void pipeline_begin_submit();  // per-submit state (the content checks of pitch-linear textures)
 VkImageViewType view_type(const ImageShape& shape);  // the view type a shader's image declaration samples
 bool dummy_ready(const ImageShape& shape);

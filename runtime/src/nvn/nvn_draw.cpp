@@ -363,6 +363,14 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         g_stats.frame_skipped++;
         return false;
     }
+    const bool bd = perf_breakdown_on();
+    uint64_t bd_t = bd ? plat::monotonic_ns() : 0;
+    auto bd_mark = [&](int bucket) {
+        if (!bd) return;
+        uint64_t now = plat::monotonic_ns();
+        perf_add_rcpu(bucket, now - bd_t);
+        bd_t = now;
+    };
     static thread_local std::vector<const ShaderInfo*> combined;
     const auto* shaders = bound_graphics_shaders(combined);
     if (!shaders || shaders->empty()) {
@@ -382,6 +390,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     std::vector<const ShaderInfo*> swapped;  // NX_SWAP_FS / NX_SKIP_FS (nvn_draw_trace.cpp)
     if (!debug_shader_overrides(shaders, fs, swapped)) return false;
     const ProgramLayout& layout = program_layout(*shaders);
+    bd_mark(0);
 
     // NX_SNAP_FS_BEFORE=<hash>[@<first draw>]: snapshot colour target 0 before draws with that fragment shader
     // (what a feedback pass like a tonemap reads), 8 at most.
@@ -467,21 +476,26 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     bool area_overflow = g_rendering && g_pass_area_tight &&
                          (!g_state.has_viewport || g_uw_wide || area_hint.width == 0 ||
                           area_hint.width > g_pass_area.width || area_hint.height > g_pass_area.height);
+    bd_mark(1);
     if (g_rendering && (need_break || targets_changed || area_overflow)) {
         (targets_changed ? g_stats.breaks_targets : g_stats.breaks_textures)++;
         draw_end_rendering(cb, 1);
         if (area_overflow) area_hint = {0, 0};
     }
+    bd_mark(4);
 
     build_sets(cb, *shaders, layout);
+    bd_mark(2);
     // Vertex and index data before the pass begins: a range a dispatch of this submit wrote may need a GPU copy
     // (nvn_written.cpp), which cannot be recorded inside a pass.
     DrawInputs in;
     if (!draw_inputs_shared(cb, vs, indexed, c, in)) {
+        bd_mark(3);
         g_stats.no_indices++;
         return false;
     }
     check_vertex_ranges(vs, fs, indexed, c, in);  // NX_CHECK_VERTS (nvn_written.cpp)
+    bd_mark(3);
     if (!g_rendering) {
         if (gpu_profile_on()) {
             GpuImage* img = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
@@ -492,6 +506,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         }
         begin_rendering(cb, tt, area_hint);
     }
+    bd_mark(4);
 
     // Pipeline.
     PipelineKey key;
@@ -567,6 +582,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
     VkPipeline pipeline = graphics_pipeline(key, layout);
     if (!pipeline) {
+        bd_mark(5);
         g_stats.no_pipeline++;
         return false;
     }
@@ -579,7 +595,9 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     } else {
         g_state_kept++;
     }
+    bd_mark(5);
     bind_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout);
+    bd_mark(6);
 
     // The vertex buffers resolved above, plus the zero stream (binding 15).
     for (uint32_t s = 0; s < 15; s++)
@@ -638,6 +656,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         occlusion_query_end(cb, oq);
         if (q) zero_draws_end(cb);
     }
+    bd_mark(7);
     g_stats.done++;
     g_pass_written |= ((1u << t.color_count) - 1) | (g_state.depth.depth_write || g_state.depth.stencil_test ? 1u << 8 : 0);
     // NX_SNAP_FS=<hash>,<hash>[@<first draw>]: also snapshot after draws with those fragment shaders (8 at most, or

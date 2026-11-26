@@ -489,6 +489,8 @@ static void cpu_log_tick() {
 static void cpu_log_tick() {}
 #endif
 
+static uint64_t g_probe_tick_frame = UINT64_MAX;
+
 // Wonder's sead::GameFramework::procFrame_ override (main+e15ec) picks the interval every frame from the main
 // thread's last frame time, fw[0x118] (GetSystemTick ticks from the end of the previous present wait to the end of
 // this frame's calc and draw recording): 2 when it reaches 15.83 ms, locked after 3 slow frames, back to 1 after 15
@@ -497,6 +499,7 @@ static void cpu_log_tick() {}
 void frame_time_probe(CPU& c) {
     const LoadedModule* m = module_at(c.x[30]);
     if (!m || c.x[30] - m->base != 0xe16ac || !c.x[19]) return;
+    g_probe_tick_frame = g_frame.load(std::memory_order_relaxed);
     plat::perf_hint_thread();  // the game's main thread makes the frame too (ADPF, PLAN.md R2)
     plat::frame_thread_tick(1);
     {
@@ -656,6 +659,11 @@ void QueuePresentTexture(CPU& c) {
         if (++n % 600 == 0) svc_profile_report(600, 2);
     }
     plat::perf_hint_thread();
+    if (g_probe_tick_frame != g_frame.load(std::memory_order_relaxed)) {
+        plat::frame_thread_tick(1);
+        static const bool cpulog = std::getenv("NX_CPU_LOG") != nullptr;
+        if (cpulog) cpu_log_tick();
+    }
     if (work_from) plat::perf_hint_frame(int64_t(t_in - work_from));
     if (auto* w = get<Window>(c.x[1])) {
         // At most two presents queued: the game runs at most two frames ahead of the replay.

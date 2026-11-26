@@ -554,6 +554,9 @@ bool begin(bool replay = false) {
 // drain, image frees, write-backs), and gpu_present as a whole; bytes through the upload buffer.
 struct Timing {
     uint64_t submits = 0, replay_ns = 0, encode_ns = 0, fence_ns = 0, submit_ns = 0, present_ns = 0, upload_bytes = 0;
+    uint64_t replay_cpu_ns = 0, sub_begin_ns = 0, sub_cache_ns = 0, sub_preup_ns = 0, sub_tail_ns = 0;
+    uint64_t pres_acq_ns = 0, pres_hist_ns = 0, pres_pass_ns = 0, pres_sub_ns = 0, pres_khr_ns = 0;
+    uint64_t rcpu_ns[8] = {};
 } g_timing;
 
 void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
@@ -597,6 +600,13 @@ void log_timing(uint64_t frames) {
         (unsigned long long)frames, fps, double(t.submits) / double(frames), ms(t.replay_ns), ms(t.encode_ns),
         ms(t.fence_ns), ms(t.submit_ns > known ? t.submit_ns - known : 0), ms(t.present_ns),
         double(t.upload_bytes) / 1e6 / double(frames));
+    if (std::getenv("NX_PERF_BREAKDOWN") != nullptr) {
+        log("nvn/vk: breakdown/frame: replay_cpu %.2f ms | rcpu(lay %.2f, tex %.2f, sets %.2f, in %.2f, pass %.2f, pipe %.2f, bind %.2f, rec %.2f) | sub(begin %.2f, cache %.2f, preup %.2f, tail %.2f) | pres(acq %.2f, hist %.2f, pass %.2f, sub %.2f, khr %.2f)",
+            ms(t.replay_cpu_ns), ms(t.rcpu_ns[0]), ms(t.rcpu_ns[1]), ms(t.rcpu_ns[2]), ms(t.rcpu_ns[3]),
+            ms(t.rcpu_ns[4]), ms(t.rcpu_ns[5]), ms(t.rcpu_ns[6]), ms(t.rcpu_ns[7]),
+            ms(t.sub_begin_ns), ms(t.sub_cache_ns), ms(t.sub_preup_ns), ms(t.sub_tail_ns),
+            ms(t.pres_acq_ns), ms(t.pres_hist_ns), ms(t.pres_pass_ns), ms(t.pres_sub_ns), ms(t.pres_khr_ns));
+    }
     frame_log(frames);
     write_back_log(frames);
     creation_log(frames);  // pipelines and ASTC decodes of the window; saves the pipeline cache now and then
@@ -610,6 +620,15 @@ struct PresentTimer {
 };
 
 }  // namespace
+
+bool perf_breakdown_on() {
+    static const bool on = std::getenv("NX_PERF_BREAKDOWN") != nullptr;
+    return on;
+}
+
+void perf_add_rcpu(int bucket, uint64_t ns) {
+    if (bucket >= 0 && bucket < 8) g_timing.rcpu_ns[bucket] += ns;
+}
 
 uint64_t draw_take_dump_request();          // nvn_draw.cpp
 
@@ -635,9 +654,22 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     } else if (pipelined()) {  // what the retired submits were the last to use (they free nothing themselves)
         free_retired_images(frame_completed());
     }
+    const bool bd = perf_breakdown_on();
+    uint64_t t_a = bd ? plat::monotonic_ns() : 0;
     if (!begin(true)) return;
+    if (bd) {
+        uint64_t now = plat::monotonic_ns();
+        g_timing.sub_begin_ns += now - t_a;
+        t_a = now;
+    }
     draw_begin_submit();
+    if (bd) {
+        uint64_t now = plat::monotonic_ns();
+        g_timing.sub_cache_ns += now - t_a;
+        t_a = now;
+    }
     preupload_flushed_textures(g_cb);
+    if (bd) g_timing.sub_preup_ns += plat::monotonic_ns() - t_a;
     gpu_profile_begin(g_cb);
     zero_draws_begin_submit(g_cb);
     occlusion_begin_submit(g_cb);
@@ -645,6 +677,9 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     // profile or the zero-draw queries: they span the submit, which is then waited for whole.
     size_t split_after = gpu_profile_on() || zero_draws_on() ? SIZE_MAX : frame_plan_split(lists);
     uint64_t t0 = plat::monotonic_ns();
+    uint64_t cpu0 = 0, cpu1 = 0;
+    long dummy_f[2] = {}, dummy_sw[2] = {};
+    if (bd) plat::thread_counters(cpu0, dummy_f, dummy_sw);
     const FrameTimes f0 = frame_times();
     Targets st;
     for (size_t k = 0; k < lists.size(); k++) {
@@ -654,10 +689,15 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     }
     draw_end_rendering(g_cb);
     const FrameTimes f1 = frame_times();  // the first part's submit and ring waits are not replay time
+    if (bd) {
+        plat::thread_counters(cpu1, dummy_f, dummy_sw);
+        g_timing.replay_cpu_ns += cpu1 > cpu0 ? cpu1 - cpu0 : 0;
+    }
     g_timing.submits++;
     g_timing.replay_ns += plat::monotonic_ns() - t0 - (f1.encode_ns - f0.encode_ns) - (f1.fence_ns - f0.fence_ns);
     g_timing.upload_bytes += async ? frame_upload_used() : g_upload_used;
     gpu_profile_mark(g_cb, "end");
+    uint64_t t_tail0 = bd ? plat::monotonic_ns() : 0;
     if (async)  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
         frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, draw_take_write_backs(),
                      gpu_profile_on() || zero_draws_on() || debug_snapshots_pending());
@@ -668,6 +708,11 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     debug_dump_requested(draw_take_dump_request());  // reads back in a submit of its own, which it waits for
     const FrameTimes f2 = frame_times();
     g_timing.encode_ns += f2.encode_ns - f_in.encode_ns, g_timing.fence_ns += f2.fence_ns - f_in.fence_ns;
+    if (bd) {
+        uint64_t tail_wall = plat::monotonic_ns() - t_tail0;
+        uint64_t tail_ef = (f2.encode_ns - f1.encode_ns) + (f2.fence_ns - f1.fence_ns);
+        g_timing.sub_tail_ns += tail_wall > tail_ef ? tail_wall - tail_ef : 0;
+    }
     g_timing.submit_ns += plat::monotonic_ns() - t_in;
 }
 
@@ -752,9 +797,12 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         }
         present_history_sync(want_hist, want_qual, src_w, src_h);
     }
+    const bool bd = perf_breakdown_on();
+    uint64_t t_p0 = bd ? plat::monotonic_ns() : 0;
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
+    if (bd && !is_paused_redraw) g_timing.pres_acq_ns += plat::monotonic_ns() - t_p0;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         make_swapchain();
         return;
@@ -771,7 +819,9 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
             p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
         }
         if (!is_paused_redraw && want_hist > 0) {
+            uint64_t t_h0 = bd ? plat::monotonic_ns() : 0;
             present_history_capture(g_cb, *src, crop);
+            if (bd) g_timing.pres_hist_ns += plat::monotonic_ns() - t_h0;
         }
     }
     GpuImage* show = src;
@@ -796,6 +846,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
             }
         }
     }
+    uint64_t t_pass0 = bd ? plat::monotonic_ns() : 0;
     bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw, show_yuv);  // nvn_present.cpp: leaves dst PRESENT_SRC
     if (show && !drawn) transition(g_cb, *show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -813,7 +864,30 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    if (bd && !is_paused_redraw) g_timing.pres_pass_ns += plat::monotonic_ns() - t_pass0;
     static uint64_t presents = 0;
+    const bool due = !is_paused_redraw && frame_dump_due(presents + 1);
+    bool dump = src && due;
+    if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);  // the present pass left it sampled
+    dump = dump && frame_dump_record(g_cb, *src);
+    VkSemaphore rendered = async_gpu() ? frame_rendered_semaphore(index) : g_rendered;
+    uint64_t t_sub0 = bd ? plat::monotonic_ns() : 0;
+    if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped frame is
+        frame_submit(acquired, rendered, {}, dump);
+    else
+        end_and_wait(acquired, rendered);
+    if (bd && !is_paused_redraw) g_timing.pres_sub_ns += plat::monotonic_ns() - t_sub0;
+    if (dump) frame_dump_write(*src, presents + 1);
+    if (due) debug_dump_textures(presents + 1);
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &rendered;
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &g_swapchain;
+    pi.pImageIndices = &index;
+    uint64_t t_khr0 = bd ? plat::monotonic_ns() : 0;
+    r = p_vkQueuePresentKHR(g_queue, &pi);
+    if (bd && !is_paused_redraw) g_timing.pres_khr_ns += plat::monotonic_ns() - t_khr0;
     if (!is_paused_redraw) {
         presents++;
         if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
@@ -821,24 +895,6 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         if (presents % 300 == 0) zero_draws_log();
         frame_sig_flush(presents);
     }
-    const bool due = !is_paused_redraw && frame_dump_due(presents);
-    bool dump = src && due;
-    if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);  // the present pass left it sampled
-    dump = dump && frame_dump_record(g_cb, *src);
-    VkSemaphore rendered = async_gpu() ? frame_rendered_semaphore(index) : g_rendered;
-    if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped frame is
-        frame_submit(acquired, rendered, {}, dump);
-    else
-        end_and_wait(acquired, rendered);
-    if (dump) frame_dump_write(*src, presents);
-    if (due) debug_dump_textures(presents);
-    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &rendered;
-    pi.swapchainCount = 1;
-    pi.pSwapchains = &g_swapchain;
-    pi.pImageIndices = &index;
-    r = p_vkQueuePresentKHR(g_queue, &pi);
     plat::frame_presented();  // cores, CPU time, present intervals (frame_stats.cpp)
     // SUBOPTIMAL re-makes the swapchain only when the surface size changed: Android returns it for every present when
     // the swapchain's transform is not the display's (a Galaxy S23 did for Hades), a rebuild per frame.

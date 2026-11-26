@@ -989,8 +989,7 @@ void pipeline_begin_submit() {
 
 uint64_t g_not_ready[6];  // why sampled_ready said no: no image, dirty, texel writes, rendered, not uploaded, layout
 
-bool sampled_ready(uint64_t texture) {
-    Texture* t = get<Texture>(texture);
+bool sampled_ready_tex(Texture* t) {
     if (!t || !t->image) return g_not_ready[0]++, false;  // no image yet (missing textures are the caller's)
     check_linear_content(*t);
     if (t->dirty && !t->image->rendered) return g_not_ready[1]++, false;
@@ -1001,6 +1000,8 @@ bool sampled_ready(uint64_t texture) {
     if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
     return ok;
 }
+
+bool sampled_ready(uint64_t texture) { return sampled_ready_tex(get<Texture>(texture)); }
 
 void sampled_ready_log() {
     log("nvn passes: textures not ready: %llu no image, %llu dirty, %llu texel writes, %llu rendered not GENERAL, "
@@ -1030,10 +1031,14 @@ VkImageView attachment_view(GpuImage& img, uint32_t level, uint32_t layer, VkFor
     return v;
 }
 
-GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
-    Texture* t = get<Texture>(texture);
-    GpuImage* img = t ? image_of(texture) : nullptr;
+static GpuImage* ensure_contents_tex(VkCommandBuffer cb, uint64_t texture, Texture* t) {
+    if (!t) return nullptr;
+    GpuImage* img = t->image ? t->image.get() : image_of(texture);
     if (!img) return nullptr;
+    if (!t->dirty.load(std::memory_order_acquire) && !t->has_writes.load(std::memory_order_acquire) &&
+        (img->rendered || img->uploaded) && img->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        return img;
+    }
     bool dirty = t->dirty.exchange(false);
     uint64_t dirty_lo = t->dirty_lo.exchange(UINT64_MAX), dirty_hi = t->dirty_hi.exchange(0);
     if (dirty_hi <= dirty_lo) dirty_lo = 0, dirty_hi = UINT64_MAX;  // marked without a range: all of it
@@ -1068,6 +1073,10 @@ GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
     return img;
 }
 
+GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
+    return ensure_contents_tex(cb, texture, get<Texture>(texture));
+}
+
 void preupload_flushed_textures(VkCommandBuffer cb) {
     static const bool off = [] {
         const char* e = std::getenv("NX_PREUPLOAD_FLUSHED");
@@ -1088,10 +1097,10 @@ void preupload_flushed_textures(VkCommandBuffer cb) {
     }
 }
 
-VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
-                         VkImageLayout* layout) {
+VkImageView sampled_view_tex(VkCommandBuffer cb, uint64_t texture, Texture* t, const ImageShape& shape,
+                             const ViewInfo* view, VkImageLayout* layout) {
     *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    GpuImage* img = ensure_contents(cb, texture);
+    GpuImage* img = ensure_contents_tex(cb, texture, t);
     static uint64_t no_image = 0, incompatible = 0;
     if (!img) {
         if (++no_image % 100000 == 1) log("nvn/vk: dummy sampled: %llu with no image, %llu with an incompatible view",
@@ -1107,13 +1116,12 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
     // mask read as G G G G: a flat silhouette, DEBUG-2.md #67). NX_POOL_SWIZZLE_ANY=1: as before.
     static const bool pool_any = std::getenv("NX_POOL_SWIZZLE_ANY") != nullptr;
     ViewInfo vi = view ? *view : ViewInfo{};
-    if (!vi.swizzle && !img->alpha_from_r)
-        if (Texture* t = get<Texture>(texture)) {
-            uint32_t s = pool_any || !view ? t->pool_swizzle.load() : 0u;
-            if (!s)
-                for (int k = 0; k < 4; k++) s |= uint32_t(std::min<uint8_t>(t->swizzle[k], 5)) << (8 * k);
-            vi.swizzle = s;
-        }
+    if (!vi.swizzle && !img->alpha_from_r && t) {
+        uint32_t s = pool_any || !view ? t->pool_swizzle.load(std::memory_order_relaxed) : 0u;
+        if (!s)
+            for (int k = 0; k < 4; k++) s |= uint32_t(std::min<uint8_t>(t->swizzle[k], 5)) << (8 * k);
+        vi.swizzle = s;
+    }
     // R11G11B10F: a channel reading A (NVNtextureSwizzle 5) reads ONE (1), after the texture's swizzle (G4).
     if (!ufloat_raw() && !img->alpha_from_r && (img->nvn_format == 0x3f || vi.format == 0x3f)) {
         uint32_t s = vi.swizzle ? vi.swizzle : 0x05040302u;  // 0: identity (R G B A)
@@ -1130,6 +1138,11 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
         return dummy_view(cb, shape);
     }
     return v;
+}
+
+VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
+                         VkImageLayout* layout) {
+    return sampled_view_tex(cb, texture, get<Texture>(texture), shape, view, layout);
 }
 
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
